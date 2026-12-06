@@ -1,5 +1,4 @@
 const { createApp, ref, reactive, computed, onMounted, watch } = Vue;
-
 function formatHue(h) {
   if (!h || h.l == null) return "未录色相";
   return "L" + h.l.toFixed(1) + " a" + h.a.toFixed(1) + " b" + h.b.toFixed(1);
@@ -49,7 +48,7 @@ const LoginView = {
 };
 
 const LotDrawer = {
-  props: ["lot", "busy"],
+  props: ["lot", "busy", "canRelease"],
   emits: ["advance", "fineness", "viscosity", "stamp", "refresh"],
   template: `
     <aside class="drawer" v-if="lot">
@@ -60,14 +59,24 @@ const LotDrawer = {
         <div class="stat-chip"><strong>{{ formatHue(lot.hue) }}</strong>色相</div>
       </div>
       <div class="drawer-section">
-        <h3>质检戳</h3>
+        <h3>质检戳（细度/粘度分两格，不合灯）</h3>
+        <div class="stamp-grid">
+          <div class="stamp-cell" :class="lot.fineness_pass ? 'stamp-ok' : 'stamp-warn'">
+            <span class="stamp-label">细度签</span>
+            <span class="stamp-state">{{ lot.fineness_pass ? '过' : '未过' }}</span>
+          </div>
+          <div class="stamp-cell" :class="lot.viscosity_pass ? 'stamp-ok' : 'stamp-warn'">
+            <span class="stamp-label">粘度签</span>
+            <span class="stamp-state">{{ lot.viscosity_pass ? '过' : '未过' }}</span>
+          </div>
+        </div>
         <div class="tag-row">
-          <span class="tag" :class="lot.fineness_pass ? 'ok' : 'warn'">细度</span>
-          <span class="tag" :class="lot.viscosity_pass ? 'ok' : 'warn'">粘度</span>
           <span class="tag" :class="lot.swatch_compared ? 'ok' : 'warn'">色样</span>
-          <span class="tag" :class="lot.release_stamped ? 'ok' : 'warn'">双戳</span>
+          <span class="tag" :class="lot.dual_stamp_complete ? 'ok' : 'warn'">双戳齐套</span>
+          <span v-if="lot.shadow_pending" class="tag warn">影子待验·未升正</span>
         </div>
         <p class="lot-meta">Hegman {{ lot.fineness_hegman ?? '—' }} · 试磨 {{ lot.trial_batch ? '是' : '否' }}</p>
+        <p v-if="lot.shadow_pending" class="error-banner">该批次缺戳已留影子待验单，未显示双戳已齐，正式出料行零增。</p>
       </div>
       <div class="drawer-section">
         <h3>细度录入</h3>
@@ -88,8 +97,20 @@ const LotDrawer = {
       </div>
       <div class="drawer-section">
         <h3>流转</h3>
-        <button class="btn primary" :disabled="busy" @click="$emit('advance')">移入下一栏</button>
-        <button class="btn" :disabled="busy" style="margin-left:6px" @click="$emit('stamp')">落双戳</button>
+        <p v-if="!canRelease" class="error-banner">当前操作者无出料权限，出料/落双戳须由出料员执行。</p>
+        <button
+          class="btn primary"
+          :disabled="busy || releaseBlocked"
+          :title="releaseBlocked ? releaseBlockReason : ''"
+          @click="$emit('advance')"
+        >{{ isReleaseStep ? '正式出料（移入可调度）' : '移入下一栏' }}</button>
+        <button
+          class="btn"
+          style="margin-left:6px"
+          :disabled="busy || !lot.release_eligible || !canRelease"
+          :title="!lot.release_eligible ? '细度、粘度两格同时为过才可落双戳' : ''"
+          @click="$emit('stamp')"
+        >落双戳</button>
         <button class="btn" :disabled="busy" style="margin-left:6px" @click="$emit('refresh')">刷新</button>
       </div>
       <div class="drawer-section" v-if="lot.recent_feeds && lot.recent_feeds.length">
@@ -125,12 +146,39 @@ const LotDrawer = {
         eye_substitute_flag: false,
       });
     }
-    return { hegman, visc, instrumentOnline, emitVisc, formatHue };
+    // 出料步骤：已锁定配方 → 可调度
+    const isReleaseStep = computed(() => !!props.lot && props.lot.board_column === "已锁定配方");
+    // 出料按钮灰置：出料步骤下须两格同时为过、双戳落账且操作者有权限
+    const releaseBlocked = computed(() => {
+      if (!props.lot) return true;
+      if (!isReleaseStep.value) return false;
+      if (!props.canRelease) return true;
+      return !(props.lot.fineness_pass && props.lot.viscosity_pass && props.lot.release_stamped);
+    });
+    const releaseBlockReason = computed(() => {
+      if (!props.lot) return "";
+      if (!props.canRelease) return "无出料权限";
+      const missing = [];
+      if (!props.lot.fineness_pass) missing.push("细度");
+      if (!props.lot.viscosity_pass) missing.push("粘度");
+      if (!props.lot.release_stamped) missing.push("双戳落账");
+      return missing.length ? "缺：" + missing.join("、") : "";
+    });
+    return {
+      hegman,
+      visc,
+      instrumentOnline,
+      emitVisc,
+      formatHue,
+      isReleaseStep,
+      releaseBlocked,
+      releaseBlockReason,
+    };
   },
 };
 
 const MotionCard = {
-  props: ["card", "selected"],
+  props: ["card", "selected", "canRelease"],
   emits: ["select", "advance"],
   template: `
     <div class="lot-card" :class="{ selected }" @click="$emit('select')">
@@ -140,20 +188,52 @@ const MotionCard = {
         <span class="tag" :class="columnAccent(card.board_column)">{{ card.board_column }}</span>
         <span v-if="card.trial_batch" class="tag trial">试磨</span>
         <span v-if="card.formula_locked" class="tag ok">已锁配方</span>
+        <span v-if="card.shadow_pending" class="tag warn">影子待验</span>
+      </div>
+      <div class="stamp-grid mini">
+        <div class="stamp-cell" :class="card.fineness_pass ? 'stamp-ok' : 'stamp-warn'">
+          <span class="stamp-label">细度</span>
+          <span class="stamp-state">{{ card.fineness_pass ? '过' : '缺' }}</span>
+        </div>
+        <div class="stamp-cell" :class="card.viscosity_pass ? 'stamp-ok' : 'stamp-warn'">
+          <span class="stamp-label">粘度</span>
+          <span class="stamp-state">{{ card.viscosity_pass ? '过' : '缺' }}</span>
+        </div>
       </div>
       <div class="card-actions" @click.stop>
-        <button class="btn primary" @click="$emit('advance')">移入下一栏</button>
+        <button
+          class="btn primary"
+          :disabled="cardAdvanceBlocked"
+          :title="cardAdvanceReason"
+          @click="$emit('advance')"
+        >{{ card.board_column === '已锁定配方' ? '正式出料' : '移入下一栏' }}</button>
       </div>
     </div>
   `,
-  setup() {
-    return { columnAccent };
+  setup(props) {
+    const cardAdvanceBlocked = computed(() => {
+      const c = props.card;
+      if (!c || c.board_column !== "已锁定配方") return false;
+      if (!props.canRelease) return true;
+      return !(c.fineness_pass && c.viscosity_pass && c.release_stamped);
+    });
+    const cardAdvanceReason = computed(() => {
+      const c = props.card;
+      if (!c || c.board_column !== "已锁定配方") return "";
+      if (!props.canRelease) return "无出料权限";
+      const missing = [];
+      if (!c.fineness_pass) missing.push("细度");
+      if (!c.viscosity_pass) missing.push("粘度");
+      if (!c.release_stamped) missing.push("双戳落账");
+      return missing.length ? "缺：" + missing.join("、") : "";
+    });
+    return { columnAccent, cardAdvanceBlocked, cardAdvanceReason };
   },
 };
 
 const KanbanBoard = {
   components: { LotDrawer, MotionCard },
-  props: ["columns", "selectedId", "selectedLot", "busy", "summary"],
+  props: ["columns", "selectedId", "selectedLot", "busy", "summary", "canRelease"],
   emits: ["select", "advance", "fineness", "viscosity", "stamp", "refresh", "create"],
   template: `
     <div class="main-area">
@@ -175,6 +255,7 @@ const KanbanBoard = {
                 :key="card.id"
                 :card="card"
                 :selected="card.id === selectedId"
+                :can-release="canRelease"
                 @select="$emit('select', card.id)"
                 @advance="$emit('advance', card.id)"
               />
@@ -189,6 +270,7 @@ const KanbanBoard = {
       <lot-drawer
         :lot="selectedLot"
         :busy="busy"
+        :can-release="canRelease"
         @advance="$emit('advance', selectedId)"
         @fineness="(v) => $emit('fineness', selectedId, v)"
         @viscosity="(p) => $emit('viscosity', selectedId, p)"
@@ -357,6 +439,7 @@ createApp({
     onMounted(tryRestore);
 
     const displayName = computed(() => (user.value ? user.value.display_name : ""));
+    const canRelease = computed(() => !!(user.value && user.value.can_release));
 
     return {
       authed,
@@ -378,6 +461,7 @@ createApp({
       stampLot,
       createLot,
       displayName,
+      canRelease,
     };
   },
   template: `
@@ -392,6 +476,12 @@ createApp({
           </div>
         </div>
         <div class="topbar-actions">
+          <span class="lot-meta">
+            操作员 {{ displayName }} ·
+            <span :class="canRelease ? 'perm-ok' : 'perm-off'">
+              出料权限：{{ canRelease ? '有' : '无' }}
+            </span>
+          </span>
           <button class="btn" @click="refreshBoard">刷新看板</button>
           <button class="btn danger" @click="logout">退出</button>
         </div>
@@ -409,6 +499,7 @@ createApp({
         :selected-lot="selectedLot"
         :busy="busy"
         :summary="summary"
+        :can-release="canRelease"
         @select="selectLot"
         @advance="advanceLot"
         @fineness="saveFineness"

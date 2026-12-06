@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
+from backend.cut_stubs.release_dual_stamp import DualStampError
 from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
 from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
@@ -40,6 +41,13 @@ def compare_swatch(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
+    # 缺戳批次不得开色样比对——无比对也跟着放行的口子在此堵死
+    try:
+        # 色样比对阶段只要求两枚质检戳（细度+粘度），release_stamped 是出料前才落的账
+        if not (lot.get("fineness_pass") and lot.get("viscosity_pass")):
+            raise DualStampError("批次细度/粘度戳未齐，色样实验室拒绝开比对")
+    except DualStampError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     delta = swatch_delta_e(
         (body.measured_l, body.measured_a, body.measured_b),
         (body.target_l, body.target_a, body.target_b),

@@ -8,12 +8,15 @@
         <p class="lot-meta">仅可调度栏批次出现在此；试磨批次禁止标可售色号。</p>
         <table class="table-mini panel-card" style="display:block;overflow:auto">
           <thead>
-            <tr><th>批号</th><th>色相</th><th>标签</th><th>优先级</th><th>操作</th></tr>
+            <tr><th>批号</th><th>色相</th><th>细度签</th><th>粘度签</th><th>双戳</th><th>标签</th><th>优先级</th><th>操作</th></tr>
           </thead>
           <tbody>
             <tr v-for="row in queue" :key="row.lot_id">
               <td>{{ row.lot_code }}</td>
               <td>{{ row.hue_name }}</td>
+              <td><span class="tag" :class="row.fineness_pass ? 'ok' : 'warn'">{{ row.fineness_pass ? '过' : '缺' }}</span></td>
+              <td><span class="tag" :class="row.viscosity_pass ? 'ok' : 'warn'">{{ row.viscosity_pass ? '过' : '缺' }}</span></td>
+              <td><span class="tag" :class="row.dual_stamp_complete && row.release_stamped ? 'ok' : 'warn'">{{ row.dual_stamp_complete && row.release_stamped ? '齐' : '未齐' }}</span></td>
               <td>{{ row.label }}</td>
               <td>{{ row.priority }}</td>
               <td>

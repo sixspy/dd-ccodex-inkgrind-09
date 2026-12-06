@@ -89,6 +89,27 @@ def lot_viscosity(
     }
 
 
+@router.get("/lot/{lot_id}/stamp-status")
+def lot_stamp_status(
+    lot_id: int,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """逐格返回细度/粘度真实盖戳状态；空粘度绝不能显示成已盖戳。"""
+    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    fineness_stamped = bool(lot["fineness_pass"])
+    viscosity_stamped = bool(lot["viscosity_pass"])
+    return {
+        "lot_id": lot_id,
+        "fineness_stamped": fineness_stamped,
+        "viscosity_stamped": viscosity_stamped,
+        "dual_stamp_complete": fineness_stamped and viscosity_stamped,
+        "release_stamped": bool(lot["release_stamped"]),
+    }
+
+
 class InstrumentBody(BaseModel):
     online: bool
 

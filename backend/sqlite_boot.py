@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -189,10 +189,38 @@ DDL_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS formal_release_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL UNIQUE,
+        fineness_pass INTEGER NOT NULL,
+        viscosity_pass INTEGER NOT NULL,
+        release_stamped INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        posted_at TEXT NOT NULL,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shadow_release_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        fineness_pass INTEGER NOT NULL,
+        viscosity_pass INTEGER NOT NULL,
+        missing_stamp TEXT NOT NULL,
+        promoted INTEGER NOT NULL DEFAULT 0,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        promoted_at TEXT
+    );
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_lots_column ON ink_lots(board_column);
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_feed_kettle ON feed_registrations(kettle_no);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_shadow_lot ON shadow_release_tickets(lot_id);
     """,
 )
 
@@ -401,6 +429,23 @@ class Database:
         except Exception:
             self._conn.rollback()
             raise
+
+    @contextmanager
+    def immediate_transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        """出料过账专用：BEGIN IMMEDIATE 立即取得库级写锁。
+
+        双路并发点出料时，第二路在事务入口即被序列化，
+        保证「双戳校验 → 正式出料记账 → 移栏/置可调度」整段原子，
+        杜绝两路都通过检查后重复写正式出料行。
+        """
+        with _CONN_LOCK:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
         self._conn.close()

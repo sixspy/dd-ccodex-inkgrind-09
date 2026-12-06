@@ -6,6 +6,7 @@
       <div class="panel-page">
         <h2 style="margin-top:0">色样比对实验室</h2>
         <p class="lot-meta">ΔE 须在容差内方可锁定配方；试磨批次不得标可售色号。</p>
+        <p class="error-banner" style="margin:0 0 0.5rem">缺细度戳或粘度戳的批次，实验室拒绝开比对（不会无比对也放行）。</p>
         <div class="panel-grid">
           <div class="panel-card">
             <h3>色样比对</h3>

@@ -24,13 +24,17 @@ def dispatch_queue(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
+    # 双戳 + 落账是入队硬条件：队列顺序/标志位都不能掩盖缺戳
     rows = fetch_all(
         db.conn,
         """
         SELECT l.*, d.schedulable, d.marked_retail, d.priority, d.window_start, d.window_end
         FROM ink_lots l
         JOIN dispatch_slots d ON d.lot_id = l.id
-        WHERE l.board_column='可调度' OR d.schedulable=1
+        WHERE (l.board_column='可调度' OR d.schedulable=1)
+          AND l.fineness_pass=1
+          AND l.viscosity_pass=1
+          AND l.release_stamped=1
         ORDER BY d.priority ASC, l.updated_at DESC
         """,
     )
@@ -47,6 +51,11 @@ def dispatch_queue(
                 "marked_retail": bool(row["marked_retail"]),
                 "sale_color_code": row["sale_color_code"],
                 "trial_batch": bool(row["trial_batch"]),
+                # 队列卡片双戳字段，须与抽屉细度/粘度两格逐格对上
+                "fineness_pass": bool(row["fineness_pass"]),
+                "viscosity_pass": bool(row["viscosity_pass"]),
+                "release_stamped": bool(row["release_stamped"]),
+                "dual_stamp_complete": bool(row["fineness_pass"]) and bool(row["viscosity_pass"]),
             }
         )
     return {"queue": items}

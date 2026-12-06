@@ -20,6 +20,31 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 SESSION_HOURS = 12
 
+# 角色：operator 仅看板/录入操作；releaser 才具备正式出料权限
+ROLE_OPERATOR = "operator"
+ROLE_RELEASER = "releaser"
+RELEASE_ROLES = frozenset({ROLE_RELEASER})
+
+
+class ReleasePermissionDenied(HTTPException):
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=403, detail=detail)
+
+
+def can_release(user: dict[str, Any]) -> bool:
+    return user.get("role") in RELEASE_ROLES
+
+
+def require_release_permission(
+    authorization: str | None = Header(default=None),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """出料端点专用依赖：无出料权限直接 403，在双戳业务校验之前拦截。"""
+    user = resolve_user(db, authorization)
+    if not can_release(user):
+        raise ReleasePermissionDenied("当前操作者无出料权限，出料按钮须由出料员执行")
+    return user
+
 
 class LoginBody(BaseModel):
     username: str = Field(min_length=2, max_length=32)
@@ -92,6 +117,7 @@ def login(body: LoginBody, db: Database = Depends(get_database)) -> dict[str, An
             "username": user["username"],
             "display_name": user["display_name"],
             "role": user["role"],
+            "can_release": can_release(user),
         },
     }
 
@@ -116,6 +142,7 @@ def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         "username": user["username"],
         "display_name": user["display_name"],
         "role": user["role"],
+        "can_release": can_release(user),
     }
 
 

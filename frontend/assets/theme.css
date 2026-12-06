@@ -227,6 +227,64 @@ a {
   color: var(--ink-violet);
 }
 
+/* 细度/粘度双格戳：两格独立，不许合成一盏绿灯 */
+.stamp-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.stamp-grid.mini {
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.stamp-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--ink-border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.stamp-cell .stamp-label {
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+}
+
+.stamp-cell .stamp-state {
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.stamp-cell.stamp-ok {
+  border-color: var(--ink-success);
+}
+
+.stamp-cell.stamp-ok .stamp-state {
+  color: var(--ink-success);
+}
+
+.stamp-cell.stamp-warn {
+  border-color: var(--ink-amber);
+}
+
+.stamp-cell.stamp-warn .stamp-state {
+  color: var(--ink-amber);
+}
+
+.perm-ok {
+  color: var(--ink-success);
+}
+
+.perm-off {
+  color: var(--ink-amber);
+}
+
 .card-actions {
   margin-top: 8px;
   display: flex;

@@ -8,9 +8,18 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from backend.auth_session import require_user
+from backend.auth_session import (
+    ReleasePermissionDenied,
+    can_release,
+    require_release_permission,
+    require_user,
+)
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
-from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
+from backend.cut_stubs.release_dual_stamp import (
+    dual_stamp_complete,
+    missing_stamps,
+    release_eligible,
+)
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
@@ -53,6 +62,16 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "SELECT * FROM viscosity_readings WHERE lot_id=? ORDER BY id DESC LIMIT 3",
         (lot_id,),
     )
+    shadow = fetch_one(
+        conn,
+        "SELECT * FROM shadow_release_tickets WHERE lot_id=? AND promoted=0 ORDER BY id DESC LIMIT 1",
+        (lot_id,),
+    )
+    formal = fetch_one(
+        conn,
+        "SELECT id FROM formal_release_ledger WHERE lot_id=?",
+        (lot_id,),
+    )
     return {
         "id": lot["id"],
         "lot_code": lot["lot_code"],
@@ -71,6 +90,12 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "hue": {"l": lot["hue_l"], "a": lot["hue_a"], "b": lot["hue_b"]},
         "release_stamped": bool(lot["release_stamped"]),
         "grind_timer_started": bool(lot["grind_timer_started"]),
+        # 双戳两格独立呈现 + 出料按钮灰置口径
+        "dual_stamp_complete": dual_stamp_complete(lot),
+        "release_eligible": release_eligible(lot),
+        "shadow_pending": shadow is not None,
+        "shadow_ticket": shadow,
+        "formally_released": formal is not None,
         "notes": lot["notes"],
         "swatch": sw,
         "dispatch": disp,
@@ -203,34 +228,120 @@ def advance_lot(
     # 只能前进一栏
     if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
         raise HTTPException(status_code=400, detail="只能移入下一栏")
-    try:
-        assert_fineness_before_release(lot, target)
-        if target in ("可调度",) and current == "已锁定配方":
-            assert_dual_stamp_on_release(lot)
-        if target == "已锁定配方" and not lot["formula_locked"]:
-            sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
-            if not sw or not sw.get("approved"):
-                raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
-    except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    now = _now()
-    db.conn.execute(
-        "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-        (target, now, lot_id),
-    )
-    if target == "可调度":
+    is_release = target == "可调度" and current == "已锁定配方"
+
+    # 非出料移栏：保留原有细度/色样闸口
+    if not is_release:
+        try:
+            assert_fineness_before_release(lot, target)
+            if target == "已锁定配方" and not lot["formula_locked"]:
+                sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
+                if not sw or not sw.get("approved"):
+                    raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
+        except (FinenessGateError, SwatchLockGateError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        now = _now()
         db.conn.execute(
-            "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
-            (lot_id,),
+            "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
+            (target, now, lot_id),
         )
-    db.conn.execute(
-        """
-        INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
-        VALUES(?,?,?,?,?,?)
-        """,
-        (lot_id, current, target, user["username"], "看板移栏", now),
-    )
-    db.conn.commit()
+        db.conn.execute(
+            """
+            INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (lot_id, current, target, user["username"], "看板移栏", now),
+        )
+        db.conn.commit()
+        return lot_card(db.conn, lot_id)
+
+    # ---- 出料过账：权限闸 + 双戳原子事务（甲写法）----
+    if not can_release(user):
+        raise ReleasePermissionDenied("当前操作者无出料权限，正式出料须由出料员执行")
+
+    now = _now()
+    with db.immediate_transaction() as conn:
+        # 事务内重读，避免两路并发都读到旧快照后双双放行
+        fresh = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        already = fetch_one(
+            conn, "SELECT id FROM formal_release_ledger WHERE lot_id=?", (lot_id,)
+        )
+        if already:
+            raise HTTPException(status_code=409, detail="该批次已正式出料，禁止重复过账")
+        missing = missing_stamps(fresh)
+        if missing or not fresh["release_stamped"]:
+            # 缺戳或双戳未落账：正式出料行零增。
+            # 仅在确有缺戳时落影子待验单（逐格记录两戳实况，绝不显示双戳已齐），
+            # 影子留痕随本事务正常提交，随后在事务外抛 422，不回滚影子单。
+            if missing:
+                conn.execute(
+                    """
+                    INSERT INTO shadow_release_tickets(
+                        lot_id,fineness_pass,viscosity_pass,missing_stamp,promoted,
+                        actor,created_at
+                    ) VALUES(?,?,?,?,0,?,?)
+                    """,
+                    (
+                        lot_id,
+                        1 if fresh["fineness_pass"] else 0,
+                        1 if fresh["viscosity_pass"] else 0,
+                        ",".join(missing),
+                        user["username"],
+                        now,
+                    ),
+                )
+            conn.execute(
+                "UPDATE ink_lots SET updated_at=? WHERE id=?",
+                (now, lot_id),
+            )
+            shadow_missing = list(missing)
+        else:
+            shadow_missing = []
+            # 双戳齐套：细度戳、粘度戳与正式出料行在同一事务内原子写入
+            conn.execute(
+                """
+                INSERT INTO formal_release_ledger(
+                    lot_id,fineness_pass,viscosity_pass,release_stamped,actor,posted_at
+                ) VALUES(?,?,?,?,?,?)
+                """,
+                (
+                    lot_id,
+                    1 if fresh["fineness_pass"] else 0,
+                    1 if fresh["viscosity_pass"] else 0,
+                    1 if fresh["release_stamped"] else 0,
+                    user["username"],
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
+                (target, now, lot_id),
+            )
+            conn.execute(
+                "UPDATE dispatch_slots SET schedulable=1 WHERE lot_id=?",
+                (lot_id,),
+            )
+            # 若存在历史影子单，齐套升正时同步标记 promoted，杜绝影子/正式混合账
+            conn.execute(
+                "UPDATE shadow_release_tickets SET promoted=1, promoted_at=? WHERE lot_id=? AND promoted=0",
+                (now, lot_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO board_audit(lot_id,from_column,to_column,actor,detail,created_at)
+                VALUES(?,?,?,?,?,?)
+                """,
+                (lot_id, current, target, user["username"], "双戳齐套正式出料", now),
+            )
+
+    # 事务已提交；缺戳/未落账在事务外转 422，影子留痕得以保留
+    if shadow_missing:
+        label = "、".join("细度戳" if m == "fineness" else "粘度戳" for m in shadow_missing)
+        raise HTTPException(status_code=422, detail=f"出料须同时加盖细度戳与粘度戳，缺：{label}")
+    if not fetch_one(db.conn, "SELECT id FROM ink_lots WHERE id=? AND release_stamped=1", (lot_id,)):
+        raise HTTPException(status_code=422, detail="出料双戳未落账，禁止流转")
     return lot_card(db.conn, lot_id)
 
 
@@ -311,15 +422,17 @@ def patch_hue(
 @router.post("/api/lots/{lot_id}/release-stamp")
 def apply_release_stamp(
     lot_id: int,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_release_permission),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
-    if not lot or not lot["fineness_pass"] or not lot["viscosity_pass"]:
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    if not lot["fineness_pass"] or not lot["viscosity_pass"]:
         raise HTTPException(status_code=422, detail="细度或粘度未达标，无法双戳")
-    db.conn.execute(
-        "UPDATE ink_lots SET release_stamped=1, updated_at=? WHERE id=?",
-        (_now(), lot_id),
-    )
-    db.conn.commit()
+    with db.immediate_transaction() as conn:
+        conn.execute(
+            "UPDATE ink_lots SET release_stamped=1, updated_at=? WHERE id=?",
+            (_now(), lot_id),
+        )
     return lot_card(db.conn, lot_id)

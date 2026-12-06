@@ -13,8 +13,18 @@
 
 ## 登录
 
-- 账号：`mixer01`
-- 密码：`mixer01`
+- 研磨操作者：`mixer01` / `mixer01`（role=operator，无出料权限）
+- 出料员：`releaser01` / `releaser01`（role=releaser，具备正式出料/落双戳权限）
+
+## 出料双戳口径（inkgrind-09 · R09）
+
+- 出料（已锁定配方 → 可调度）须细度戳、粘度戳同时为过且双戳落账，过账在单条
+  `BEGIN IMMEDIATE` 事务内完成「双戳校验 → 正式出料记账 → 移栏/置可调度」。
+- 缺任一戳：正式出料行零增，仅留一张影子待验单（逐格记录两戳实况，抽屉不显示双戳已齐）；
+  双戳齐套后再次出料，影子单原子升正、标记 promoted，禁止细度走正式账、粘度留影子单的混合账。
+- 关键端点：`/api/lots/{id}/release-stamp`、`/api/viscosity/lot/{id}/stamp-status`、
+  `/api/dispatch/queue`（入队硬校验双戳）。
+- 并发脚本：`python -I race_ig_f09_stamp_duel.py --case {viscosity|fineness|both|complete}`。
 
 ## 本地开发
 
